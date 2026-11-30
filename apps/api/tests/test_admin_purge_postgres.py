@@ -20,7 +20,7 @@ from collections.abc import Iterator
 
 import psycopg
 import pytest
-from fixtures.postgres_scratch import requires_test_database, scratch_schema_dsn
+from fixtures.postgres_scratch import cache_pool, requires_test_database, scratch_schema_dsn
 
 from api.admin import main
 from api.persona.cache import CachedNarration, PostgresNarrationCache, ensure_schema
@@ -45,10 +45,11 @@ def dsn() -> Iterator[str]:
     with scratch_schema_dsn() as (scratch_dsn, _):
         with psycopg.connect(scratch_dsn) as conn:
             ensure_schema(conn)
-        for key, version, _ in SEED:
-            PostgresNarrationCache(scratch_dsn, prompt_version=version).set(
-                key, CachedNarration(text=f"Narration {key}.", contested=False)
-            )
+        with cache_pool(scratch_dsn) as pool:
+            for key, version, _ in SEED:
+                PostgresNarrationCache(pool, prompt_version=version).set(
+                    key, CachedNarration(text=f"Narration {key}.", contested=False)
+                )
         with psycopg.connect(scratch_dsn) as conn:
             for key, _, days in SEED:
                 conn.execute(

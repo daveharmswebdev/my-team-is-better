@@ -245,6 +245,13 @@ class ClaudeNarrator:
         self._tool: dict[str, Any] = tool if tool is not None else tool_schema()
 
     @property
+    def client(self) -> anthropic.Anthropic:
+        """The SDK client this narrator sends on. Production shares one per
+        process (`api.deps.anthropic_client`, issue #207); `with_tool` keeps
+        it."""
+        return self._client
+
+    @property
     def model(self) -> str:
         return self._profile.model
 

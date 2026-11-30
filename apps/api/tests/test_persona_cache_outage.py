@@ -7,17 +7,18 @@ saves a Claude call. So:
 - a cache read that fails with a database error is a logged miss, and the
   request narrates normally (`cached=False`);
 - a cache write that fails is logged, and the response is still returned;
-- `PostgresNarrationCache` itself degrades the same way when it cannot
-  connect, and every connect it makes carries a bounded `connect_timeout`, so
-  an unreachable host fails fast instead of hanging on the OS TCP timeout;
+- `PostgresNarrationCache` itself degrades the same way when its pool cannot
+  lend a connection, and every pooled connect carries a bounded
+  `connect_timeout`, so an unreachable host fails fast instead of hanging on
+  the OS TCP timeout (the pool itself, issue #207: `test_persona_cache_pool.py`);
 - `main.lifespan`'s `ensure_schema` failing at startup is logged, and the app
   still serves `/health` and the catalog routes;
 - the fail-open is narrow: only `psycopg.Error` is swallowed, so a programming
   bug in the cache path (here a `RuntimeError`) still surfaces.
 
-Nothing here opens a real Postgres connection or calls Claude: stores are
-fakes, and `psycopg.connect` is monkeypatched to raise or to hand back a fake
-connection.
+Nothing here opens a real Postgres connection or calls Claude: stores and
+pools are fakes, and the lifespan's `psycopg.connect` is monkeypatched to
+raise or to hand back a fake connection.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ import contextlib
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -37,7 +38,12 @@ import api.main as main_module
 import api.persona.cache as cache_module
 from api.deps import get_narration_cache, get_narrator
 from api.main import app
-from api.persona.cache import CachedNarration, PostgresNarrationCache
+from api.persona.cache import (
+    CachedNarration,
+    ConnectionSource,
+    PostgresNarrationCache,
+    build_cache_pool,
+)
 
 REAL_NARRATION = "Solid case, no notes."
 READ_ERROR = "read side: server closed the connection unexpectedly"
@@ -214,11 +220,30 @@ def _narration() -> CachedNarration:
     return CachedNarration(text=REAL_NARRATION, contested=False)
 
 
+class _BrokenPool:
+    """Stands in for the cache's connection pool (issue #207): every borrow
+    raises `error` (default: an unreachable-host `OperationalError`, what a
+    pooled connect surfaces as)."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.error = error if error is not None else psycopg.OperationalError("host unreachable")
+        self.borrows = 0
+
+    @contextlib.contextmanager
+    def connection(self, timeout: float | None = None) -> Iterator[Any]:
+        self.borrows += 1
+        raise self.error
+        yield  # pragma: no cover - unreachable; makes this a generator
+
+
+def _pooled(pool: _BrokenPool) -> PostgresNarrationCache:
+    return PostgresNarrationCache(cast(ConnectionSource, pool), prompt_version="persona-test")
+
+
 def test_postgres_cache_get_is_a_logged_miss_when_postgres_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(psycopg, "connect", _ConnectRecorder())
-    cache = PostgresNarrationCache(FAKE_DSN, prompt_version="persona-test")
+    cache = _pooled(_BrokenPool())
 
     with caplog.at_level(logging.WARNING):
         assert cache.get("some-key") is None
@@ -229,10 +254,9 @@ def test_postgres_cache_get_is_a_logged_miss_when_postgres_is_unreachable(
 
 
 def test_postgres_cache_set_is_logged_and_skipped_when_postgres_is_unreachable(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(psycopg, "connect", _ConnectRecorder())
-    cache = PostgresNarrationCache(FAKE_DSN, prompt_version="persona-test")
+    cache = _pooled(_BrokenPool())
 
     with caplog.at_level(logging.WARNING):
         cache.set("some-key", _narration())  # must not raise
@@ -242,11 +266,8 @@ def test_postgres_cache_set_is_logged_and_skipped_when_postgres_is_unreachable(
     assert "host unreachable" in warnings[0].getMessage()
 
 
-def test_postgres_cache_does_not_swallow_non_database_errors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(psycopg, "connect", _ConnectRecorder(RuntimeError("not a db error")))
-    cache = PostgresNarrationCache(FAKE_DSN, prompt_version="persona-test")
+def test_postgres_cache_does_not_swallow_non_database_errors() -> None:
+    cache = _pooled(_BrokenPool(RuntimeError("not a db error")))
 
     with pytest.raises(RuntimeError, match="not a db error"):
         cache.get("some-key")
@@ -260,27 +281,36 @@ def test_connect_timeout_is_a_few_seconds() -> None:
     assert 1 <= timeout <= 10
 
 
-def test_postgres_cache_get_and_set_pass_a_bounded_connect_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recorder = _ConnectRecorder()
-    monkeypatch.setattr(psycopg, "connect", recorder)
-    cache = PostgresNarrationCache(FAKE_DSN, prompt_version="persona-test")
-
-    # Suppressed so this test isolates the timeout from the fail-open above.
-    with contextlib.suppress(psycopg.Error):
-        cache.get("some-key")
-    with contextlib.suppress(psycopg.Error):
-        cache.set("some-key", _narration())
-
-    assert len(recorder.calls) == 2
-    for kwargs in recorder.calls:
-        assert kwargs.get("connect_timeout") == cache_module.CONNECT_TIMEOUT_SECONDS
+def test_every_pooled_connection_carries_the_bounded_connect_timeout() -> None:
+    """Since #207 the store never connects; the pool does, with these kwargs
+    on every connect (`test_persona_cache_pool.py` pins the rest of them)."""
+    pool = build_cache_pool(FAKE_DSN)
+    try:
+        assert isinstance(pool.kwargs, dict)
+        assert pool.kwargs["connect_timeout"] == cache_module.CONNECT_TIMEOUT_SECONDS
+    finally:
+        pool.close()
 
 
 # ---------------------------------------------------------------------------
 # lifespan: ensure_schema at startup
 # ---------------------------------------------------------------------------
+
+
+class _UnopenedPool:
+    """The lifespan's pool in these tests (issue #207): opened and closed,
+    never connecting, so only `ensure_schema`'s own connect is under test."""
+
+    def open(self, wait: bool = False, timeout: float = 30.0) -> None:
+        return None
+
+    def close(self, timeout: float = 5.0) -> None:
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _no_real_cache_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "build_cache_pool", lambda dsn: _UnopenedPool())
 
 
 def test_app_starts_and_serves_when_ensure_schema_cannot_reach_postgres(

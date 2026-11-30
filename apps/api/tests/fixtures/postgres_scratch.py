@@ -7,10 +7,12 @@ Those tests run only when `TEST_DATABASE_URL` names a disposable database
 
 `scratch_schema_dsn` creates a randomly named schema in that database and
 yields a DSN whose libpq `options` set `search_path` to it, so every
-connection the code under test opens -- `PostgresNarrationCache` connects
-per call, `api.admin` once per command -- sees only that schema's
-`persona_cache`. The schema is dropped afterwards. Nothing here assumes the
-database is empty, and nothing touches any other database.
+connection the code under test opens -- the narration cache's pool
+(`cache_pool` below, production's own `build_cache_pool`, issue #207, which
+keeps the DSN's `options` and adds its statement timeout), `api.admin` once
+per command -- sees only that schema's `persona_cache`. The schema is dropped
+afterwards. Nothing here assumes the database is empty, and nothing touches
+any other database.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+from api.persona.cache import CachePool, build_cache_pool
 
 TEST_DATABASE_URL_VAR = "TEST_DATABASE_URL"
 
@@ -59,3 +63,17 @@ def scratch_schema_dsn() -> Iterator[tuple[str, str]]:
         with psycopg.connect(base) as admin:
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
             admin.commit()
+
+
+@contextmanager
+def cache_pool(dsn: str, *, wait: bool = True) -> Iterator[CachePool]:
+    """Production's own narration cache pool (`build_cache_pool`, issue #207)
+    on `dsn`, opened and closed around the block. `wait=True` holds until the
+    pool has its first connection, so a test starts with a warm pool; pass
+    `wait=False` for a server that is meant to be unreachable."""
+    pool = build_cache_pool(dsn)
+    pool.open(wait=wait, timeout=10.0)
+    try:
+        yield pool
+    finally:
+        pool.close()
