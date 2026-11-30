@@ -15,8 +15,10 @@ reads backing `apps/web`'s year/team picker fields. This module wires up the
 app, the liveness check, both routers, the engine-exception -> HTTP mapping,
 CORS (issue #14, so the browser-based `apps/web` frontend on a separate
 origin can call these routes), and (via `lifespan`) the one-time
-`ensure_schema` call for issue #4's Postgres response cache -- a `lifespan`
-context manager rather than the deprecated `@app.on_event("startup")`.
+`ensure_schema` call for issue #4's Postgres response cache, plus that
+cache's connection pool, opened at startup and closed at shutdown (issue
+#207) -- a `lifespan` context manager rather than the deprecated
+`@app.on_event("startup")`.
 """
 
 import logging
@@ -29,8 +31,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api.catalog import router as catalog_router
 from api.config import CORS_ALLOWED_ORIGINS, DATABASE_URL
+from api.deps import install_cache_pool
 from api.errors import register_exception_handlers
-from api.persona.cache import CONNECT_TIMEOUT_SECONDS, ensure_schema
+from api.persona.cache import (
+    CONNECT_TIMEOUT_SECONDS,
+    CachePool,
+    build_cache_pool,
+    ensure_schema,
+)
 from api.players import router as players_router
 from api.share import router as share_router
 from api.verdict import router as verdict_router
@@ -42,6 +50,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # `DATABASE_URL` is intentionally unset in CI (see CLAUDE.md/issue #4's
     # negative scope) -- skip schema setup rather than failing startup.
+    pool: CachePool | None = None
     if DATABASE_URL:
         # Issue #206: the persona cache is optional, the app is not. A
         # Postgres failure here is logged and the app serves anyway: verdicts
@@ -52,7 +61,26 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 ensure_schema(conn)
         except psycopg.Error as exc:
             logger.warning("Persona cache schema setup failed, starting without a cache: %s", exc)
-    yield
+        # Issue #207: the cache's one connection pool for this process,
+        # opened whatever the schema setup did. `wait=False`: the pool
+        # connects in the background, so an unreachable Postgres never holds
+        # up startup; until it connects, each borrow times out into a miss.
+        # Building it parses the DSN, so a malformed one is logged here too
+        # and the app serves uncached.
+        try:
+            pool = build_cache_pool(DATABASE_URL)
+        except psycopg.Error as exc:
+            logger.warning("Persona cache pool setup failed, starting without a cache: %s", exc)
+    if pool is None:
+        yield
+        return
+    pool.open(wait=False)
+    install_cache_pool(pool)
+    try:
+        yield
+    finally:
+        install_cache_pool(None)
+        pool.close()
 
 
 app = FastAPI(title="My Team Is Better API", lifespan=lifespan)

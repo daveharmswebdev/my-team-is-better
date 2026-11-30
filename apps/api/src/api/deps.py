@@ -47,6 +47,13 @@ before, except that a missing `DATABASE_URL` no longer raises (issue #206):
 `get_narration_cache` logs a warning and returns a `DisabledNarrationCache`,
 so verdicts are served uncached instead of 500-ing.
 
+Neither builds per-request setup any more (issue #207). `get_narrator` hands
+every `ClaudeNarrator` the process's one `anthropic.Anthropic` client
+(`anthropic_client`), and `get_narration_cache` builds its
+`PostgresNarrationCache` on the connection pool `api.main.lifespan` opens and
+installs here (`install_cache_pool`). With `DATABASE_URL` set but no pool
+installed, it serves uncached and logs, as for a missing `DATABASE_URL`.
+
 `get_call_budget` (issue #236) returns the one `RollingWindowCallBudget` this
 process has, sized by `api.config.CLAUDE_CALLS_PER_MINUTE`: it is created at
 import, not per request, because a per-request budget would bound nothing.
@@ -71,8 +78,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from collections.abc import Iterator
 
+import anthropic
 from cfb_strength.config import DB_PATH
 from cfb_strength.db.connection import get_conn
 from fastapi import Depends
@@ -88,6 +97,7 @@ from api.config import (
 )
 from api.persona.budget import CallBudget, RollingWindowCallBudget, UnlimitedCallBudget
 from api.persona.cache import (
+    ConnectionSource,
     DisabledNarrationCache,
     InMemoryNarrationCache,
     NarrationCacheStore,
@@ -116,6 +126,22 @@ def get_db_conn() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+_cache_pool: ConnectionSource | None = None
+
+
+def install_cache_pool(pool: ConnectionSource | None) -> None:
+    """Make `pool` the one every `PostgresNarrationCache` borrows from, or
+    clear it with `None` (issue #207). `api.main.lifespan` installs the pool
+    it opens at startup and clears it before closing it at shutdown."""
+    global _cache_pool
+    _cache_pool = pool
+
+
+def cache_pool() -> ConnectionSource | None:
+    """The installed narration cache pool, if the lifespan has opened one."""
+    return _cache_pool
+
+
 def get_narration_cache() -> NarrationCacheStore:
     if APP_TEST_MODE:
         return InMemoryNarrationCache()
@@ -125,7 +151,14 @@ def get_narration_cache() -> NarrationCacheStore:
         # log it on every request, so a missing DATABASE_URL is never silent.
         logger.warning("DATABASE_URL is not configured -- persona narration cache disabled")
         return DisabledNarrationCache()
-    return PostgresNarrationCache(DATABASE_URL, prompt_version=PROMPT_VERSION)
+    pool = _cache_pool
+    if pool is None:
+        # Issue #207: the store borrows from the pool the lifespan opens and
+        # never connects on its own. With no pool (the lifespan has not run,
+        # or has shut down) serve uncached, the same way, and say so.
+        logger.warning("No narration cache pool is open -- persona narration cache disabled")
+        return DisabledNarrationCache()
+    return PostgresNarrationCache(pool, prompt_version=PROMPT_VERSION)
 
 
 def get_qb_narration_cache(
@@ -159,12 +192,35 @@ def get_call_budget() -> CallBudget:
     return _CALL_BUDGET
 
 
+_anthropic_client: anthropic.Anthropic | None = None
+_anthropic_client_lock = threading.Lock()
+
+
+def anthropic_client() -> anthropic.Anthropic:
+    """The one Anthropic SDK client this process has (issue #207), built on
+    first use. A client holds an HTTP connection pool, so building one per
+    request paid a TCP connect and a TLS handshake on every verdict, cache
+    hits included (the narrator is resolved before the cache is read). The
+    SDK client is safe to share across the threadpool's request threads. The
+    lock only stops two first requests from building two clients."""
+    global _anthropic_client
+    client = _anthropic_client
+    if client is None:
+        with _anthropic_client_lock:
+            if _anthropic_client is None:
+                # No explicit key: ANTHROPIC_API_KEY resolves from the
+                # environment the normal way (issue #4's brief).
+                _anthropic_client = anthropic.Anthropic()
+            client = _anthropic_client
+    return client
+
+
 def get_narrator() -> Narrator:
     """The team verdicts' narrator, on `api.config.TEAM_NARRATOR_MODEL`
-    (issue #463)."""
+    (issue #463), sending on the process's one client (issue #207)."""
     if APP_TEST_MODE:
         return StubNarrator()
-    return ClaudeNarrator(model=TEAM_NARRATOR_MODEL)
+    return ClaudeNarrator(anthropic_client(), model=TEAM_NARRATOR_MODEL)
 
 
 def get_qb_narrator(narrator: Narrator = Depends(get_narrator)) -> Narrator:

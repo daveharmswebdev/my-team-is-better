@@ -11,6 +11,12 @@ module skips; it never reads `DATABASE_URL`.
 
 Reading rows back to check what was stored uses a plain `SELECT` on the
 scratch schema: that is the assertion, not a copy of the code under test.
+
+Since issue #207 the store borrows from production's own connection pool
+(`build_cache_pool`, opened here by `fixtures.postgres_scratch.cache_pool`),
+so these also run the pool's real statement timeout, its acquire timeout
+against a server it cannot reach, and its replacement of a connection the
+server killed.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ from cfb_strength.evidence.proof import build_team_case
 from fastapi.testclient import TestClient
 from fixtures.narrator_fake import FakeNarrator
 from fixtures.postgres_scratch import (
+    cache_pool,
     configured_test_database_url,
     requires_test_database,
     scratch_schema_dsn,
@@ -38,7 +45,9 @@ from api.deps import get_narration_cache, get_narrator
 from api.main import app
 from api.models import TeamCaseOut
 from api.persona.cache import (
+    STATEMENT_TIMEOUT_MS,
     CachedNarration,
+    CachePool,
     PostgresNarrationCache,
     cache_key,
     ensure_schema,
@@ -72,6 +81,14 @@ def dsn(scratch: tuple[str, str]) -> str:
     with psycopg.connect(scratch_dsn) as conn:
         ensure_schema(conn)
     return scratch_dsn
+
+
+@pytest.fixture
+def pool(dsn: str) -> Iterator[CachePool]:
+    """Production's cache pool (`build_cache_pool`, issue #207) on that
+    schema, warm and closed afterwards."""
+    with cache_pool(dsn) as opened:
+        yield opened
 
 
 def _texas_2005_key() -> str:
@@ -141,8 +158,8 @@ def test_ensure_schema_creates_the_table_and_is_idempotent(scratch: tuple[str, s
     assert _columns(scratch_dsn, schema) == EXPECTED_COLUMNS
 
 
-def test_ensure_schema_keeps_existing_rows(dsn: str) -> None:
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+def test_ensure_schema_keeps_existing_rows(dsn: str, pool: CachePool) -> None:
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("kept", CachedNarration(text="Still here.", contested=False))
 
     with psycopg.connect(dsn) as conn:
@@ -156,9 +173,9 @@ def test_ensure_schema_keeps_existing_rows(dsn: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_miss_then_set_then_hit_with_a_real_cache_key(dsn: str) -> None:
+def test_miss_then_set_then_hit_with_a_real_cache_key(dsn: str, pool: CachePool) -> None:
     key = _texas_2005_key()
-    cache = PostgresNarrationCache(dsn, prompt_version=PROMPT_VERSION)
+    cache = PostgresNarrationCache(pool, prompt_version=PROMPT_VERSION)
     narration = CachedNarration(text="Texas, 2005. Vince did that.", contested=False)
 
     assert cache.get(key) is None
@@ -166,14 +183,14 @@ def test_miss_then_set_then_hit_with_a_real_cache_key(dsn: str) -> None:
 
     assert cache.get(key) == narration
     # A second store on the same database (a later request) sees it too.
-    assert PostgresNarrationCache(dsn, prompt_version=PROMPT_VERSION).get(key) == narration
+    assert PostgresNarrationCache(pool, prompt_version=PROMPT_VERSION).get(key) == narration
     assert _rows(dsn) == [(key, narration.text, False, PROMPT_VERSION)]
 
 
-def test_set_on_an_existing_key_overwrites_it(dsn: str) -> None:
+def test_set_on_an_existing_key_overwrites_it(dsn: str, pool: CachePool) -> None:
     key = _texas_2005_key()
-    old = PostgresNarrationCache(dsn, prompt_version="persona-old")
-    new = PostgresNarrationCache(dsn, prompt_version="persona-new")
+    old = PostgresNarrationCache(pool, prompt_version="persona-old")
+    new = PostgresNarrationCache(pool, prompt_version="persona-new")
 
     old.set(key, CachedNarration(text="First take.", contested=False))
     new.set(key, CachedNarration(text="Second take.", contested=True))
@@ -183,8 +200,8 @@ def test_set_on_an_existing_key_overwrites_it(dsn: str) -> None:
     assert _rows(dsn) == [(key, "Second take.", True, "persona-new")]
 
 
-def test_overwrite_refreshes_created_at(dsn: str) -> None:
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+def test_overwrite_refreshes_created_at(dsn: str, pool: CachePool) -> None:
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("k", CachedNarration(text="Old.", contested=False))
     with psycopg.connect(dsn) as conn:
         conn.execute(
@@ -201,8 +218,8 @@ def test_overwrite_refreshes_created_at(dsn: str) -> None:
 
 
 @pytest.mark.parametrize("contested", [True, False])
-def test_contested_flag_round_trips(dsn: str, contested: bool) -> None:
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+def test_contested_flag_round_trips(pool: CachePool, contested: bool) -> None:
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("contested-key", CachedNarration(text="Coin flip.", contested=contested))
 
     hit = cache.get("contested-key")
@@ -211,10 +228,10 @@ def test_contested_flag_round_trips(dsn: str, contested: bool) -> None:
     assert hit is not None and hit.contested is contested
 
 
-def test_prompt_version_label_is_stored_as_written(dsn: str) -> None:
-    team = PostgresNarrationCache(dsn, prompt_version=PROMPT_VERSION)
+def test_prompt_version_label_is_stored_as_written(dsn: str, pool: CachePool) -> None:
+    team = PostgresNarrationCache(pool, prompt_version=PROMPT_VERSION)
     qb = team.with_prompt_version(QB_PROMPT_VERSION)
-    odd = PostgresNarrationCache(dsn, prompt_version="Persona v13 -- ünïcode 'quoted'")
+    odd = PostgresNarrationCache(pool, prompt_version="Persona v13 -- ünïcode 'quoted'")
 
     team.set("a-team", CachedNarration(text="Team.", contested=False))
     qb.set("b-qb", CachedNarration(text="QB.", contested=False))
@@ -228,16 +245,16 @@ def test_prompt_version_label_is_stored_as_written(dsn: str) -> None:
     }
 
 
-def test_narration_text_round_trips_byte_for_byte(dsn: str) -> None:
+def test_narration_text_round_trips_byte_for_byte(pool: CachePool) -> None:
     text = 'It\'s 41-38.\nVince — 467 yards; "the" drive. 🏈 %s %(x)s \\ end'
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("text-key", CachedNarration(text=text, contested=False))
 
     assert cache.get("text-key") == CachedNarration(text=text, contested=False)
 
 
-def test_keys_are_independent(dsn: str) -> None:
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+def test_keys_are_independent(pool: CachePool) -> None:
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("one", CachedNarration(text="One.", contested=False))
 
     assert cache.get("two") is None
@@ -249,10 +266,12 @@ def test_keys_are_independent(dsn: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_verdict_route_misses_then_hits_through_real_postgres(client: TestClient, dsn: str) -> None:
+def test_verdict_route_misses_then_hits_through_real_postgres(
+    client: TestClient, dsn: str, pool: CachePool
+) -> None:
     narrator = FakeNarrator(["Texas. Next question."])
     app.dependency_overrides[get_narration_cache] = lambda: PostgresNarrationCache(
-        dsn, prompt_version=PROMPT_VERSION
+        pool, prompt_version=PROMPT_VERSION
     )
     app.dependency_overrides[get_narrator] = lambda: narrator
 
@@ -303,7 +322,9 @@ def test_unreachable_server_is_a_logged_miss_and_a_skipped_write(
     assert base is not None
     closed = make_conninfo(base, host="127.0.0.1", port=str(_closed_port()))
 
-    _assert_fails_open(PostgresNarrationCache(closed, prompt_version="persona-test"), caplog)
+    # The pool never gets a connection, so each borrow times out (`PoolTimeout`).
+    with cache_pool(closed, wait=False) as pool:
+        _assert_fails_open(PostgresNarrationCache(pool, prompt_version="persona-test"), caplog)
 
 
 def test_server_refusing_the_connection_is_a_logged_miss_and_a_skipped_write(
@@ -313,7 +334,8 @@ def test_server_refusing_the_connection_is_a_logged_miss_and_a_skipped_write(
     assert base is not None
     missing_db = make_conninfo(base, dbname="t210_no_such_database")
 
-    _assert_fails_open(PostgresNarrationCache(missing_db, prompt_version="persona-test"), caplog)
+    with cache_pool(missing_db, wait=False) as pool:
+        _assert_fails_open(PostgresNarrationCache(pool, prompt_version="persona-test"), caplog)
 
 
 def test_missing_table_is_a_logged_miss_and_a_skipped_write(
@@ -323,25 +345,67 @@ def test_missing_table_is_a_logged_miss_and_a_skipped_write(
     schema setup failed): the real `UndefinedTable` error fails open too."""
     scratch_dsn, _ = scratch
 
-    _assert_fails_open(PostgresNarrationCache(scratch_dsn, prompt_version="persona-test"), caplog)
+    with cache_pool(scratch_dsn) as pool:
+        _assert_fails_open(PostgresNarrationCache(pool, prompt_version="persona-test"), caplog)
 
 
-def test_store_recovers_after_the_server_terminates_a_session(dsn: str) -> None:
-    """A connection the server kills mid-session (a restart, an idle reaper)
-    surfaces as a real `psycopg.OperationalError` on the next statement. The
-    cache connects per call, so the store recovers on the next call."""
-    cache = PostgresNarrationCache(dsn, prompt_version="persona-test")
+def test_store_recovers_after_the_server_terminates_its_pooled_connection(
+    pool: CachePool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pooled connection the server kills while it sits idle (a restart,
+    an idle reaper) is caught by the pool's check before it is lent and
+    replaced (issue #207), so the next read still hits, with no warning."""
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
     cache.set("k", CachedNarration(text="Kept.", contested=False))
 
-    killed = psycopg.connect(dsn, autocommit=True)
-    try:
-        pid = killed.info.backend_pid
-        with psycopg.connect(dsn, autocommit=True) as killer:
-            killer.execute("SELECT pg_terminate_backend(%s)", (pid,))
-        with pytest.raises(psycopg.OperationalError):
-            killed.execute("SELECT 1")
-    finally:
-        killed.close()
+    with pool.connection() as conn:
+        pid = conn.info.backend_pid
+    base = configured_test_database_url()
+    assert base is not None
+    with psycopg.connect(base, autocommit=True) as killer:
+        killer.execute("SELECT pg_terminate_backend(%s)", (pid,))
 
-    # The next call opens a fresh connection and still works.
+    with caplog.at_level(logging.WARNING):
+        assert cache.get("k") == CachedNarration(text="Kept.", contested=False)
+    assert _api_warnings(caplog) == []
+    with pool.connection() as conn:
+        assert conn.info.backend_pid != pid
+
+
+# ---------------------------------------------------------------------------
+# Issue #207: the pool's statement timeout, against the real server
+# ---------------------------------------------------------------------------
+
+
+def test_pooled_connections_keep_the_dsn_options_and_add_the_statement_timeout(
+    scratch: tuple[str, str], pool: CachePool
+) -> None:
+    _, schema = scratch
+    with pool.connection() as conn:
+        timeout = conn.execute("SHOW statement_timeout").fetchone()
+        search_path = conn.execute("SHOW search_path").fetchone()
+
+    assert timeout == (f"{STATEMENT_TIMEOUT_MS // 1000}s",)
+    assert search_path == (schema,)
+
+
+def test_a_statement_held_past_the_timeout_is_a_logged_miss(
+    dsn: str, pool: CachePool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another session holds `persona_cache` locked, so the read blocks; the
+    server cancels it at `statement_timeout` (`QueryCanceled`) and the read
+    is a miss instead of a hung request."""
+    cache = PostgresNarrationCache(pool, prompt_version="persona-test")
+    cache.set("k", CachedNarration(text="Kept.", contested=False))
+
+    with psycopg.connect(dsn) as locker:
+        locker.execute("LOCK TABLE persona_cache IN ACCESS EXCLUSIVE MODE")
+        with caplog.at_level(logging.WARNING):
+            assert cache.get("k") is None
+        locker.rollback()
+
+    warnings = _api_warnings(caplog)
+    assert len(warnings) == 1
+    assert "statement timeout" in warnings[0].getMessage()
+    # Lock released: the same pool reads it again.
     assert cache.get("k") == CachedNarration(text="Kept.", contested=False)

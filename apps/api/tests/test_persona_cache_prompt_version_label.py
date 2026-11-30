@@ -8,15 +8,18 @@ relabels the production Postgres store with `QB_PROMPT_VERSION` and passes
 any other store (a test's in-memory fake, the disabled store) through.
 
 These run the real routes against a real `PostgresNarrationCache` whose
-`psycopg.connect` is replaced by a fake connection that records each INSERT's
-parameters: no Postgres, no Claude call (the narrator is the `FakeNarrator`).
+connection pool (issue #207) lends a fake connection that records each
+INSERT's parameters: no Postgres, no Claude call (the narrator is the
+`FakeNarrator`).
 The cache keys themselves are untouched; `test_persona_cache_key_fact_block.py`
 pins them.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any, cast
 
 import psycopg
 import pytest
@@ -30,6 +33,7 @@ from api.deps import get_narration_cache, get_narrator, get_qb_narration_cache
 from api.main import app
 from api.persona.cache import (
     CachedNarration,
+    ConnectionSource,
     DisabledNarrationCache,
     InMemoryNarrationCache,
     PostgresNarrationCache,
@@ -63,14 +67,36 @@ class _RecordingConn:
         return None
 
 
+class _RecordingPool:
+    """The cache's connection pool (issue #207), lending `_RecordingConn`s."""
+
+    def __init__(self, inserts: list[tuple[Any, ...]]) -> None:
+        self._inserts = inserts
+
+    @contextmanager
+    def connection(self, timeout: float | None = None) -> Iterator[_RecordingConn]:
+        yield _RecordingConn(self._inserts)
+
+
 def _written_versions(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """Every INSERT's parameters, through a recording pool installed as the
+    process's cache pool. `psycopg.connect` raises: the store must never
+    connect on its own."""
     inserts: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: _RecordingConn(inserts))
+    pool = cast(ConnectionSource, _RecordingPool(inserts))
+    monkeypatch.setattr(deps_module, "_cache_pool", pool)
+
+    def _connect(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the cache must borrow from its pool")
+
+    monkeypatch.setattr(psycopg, "connect", _connect)
     return inserts
 
 
 def _wire_production_store(narrator: FakeNarrator) -> None:
-    store = PostgresNarrationCache(FAKE_DSN, prompt_version=PROMPT_VERSION)
+    pool = deps_module.cache_pool()
+    assert pool is not None
+    store = PostgresNarrationCache(pool, prompt_version=PROMPT_VERSION)
     app.dependency_overrides[get_narration_cache] = lambda: store
     app.dependency_overrides[get_narrator] = lambda: narrator
 
