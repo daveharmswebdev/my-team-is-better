@@ -6,8 +6,12 @@ may not be populated yet; see this module's RETURN notes).
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+import warnings
 from pathlib import Path
 
 import pytest
@@ -15,8 +19,10 @@ import pytest
 from cfb_strength.contracts import Game
 from cfb_strength.db.connection import ensure_schema, get_conn
 from cfb_strength.ratings.compute_ratings import (
+    SeasonGapWarning,
     _franchise_successors,
     _load_games,
+    _missing_season_ranges,
     _rerank_for_display,
     _store_elo_ledgers,
     compute_and_store,
@@ -25,6 +31,7 @@ from cfb_strength.ratings.compute_ratings import (
 from cfb_strength.ratings.elo import (
     _MIN_DENOM_FRACTION,
     ELO_CONFIGS,
+    EloCareerRating,
     EloRating,
     rating_shift,
     revert_between_seasons,
@@ -1453,3 +1460,166 @@ def test_store_elo_ledgers_rejects_ledgers_with_different_constants(tmp_path: Pa
         _store_elo_ledgers(conn, 2005, "elo", [cfb[1], nfl[2]], "cfb")
     assert _ledger_row_counts(conn, 2005, "elo", "cfb") == (0, 0)
     conn.close()
+
+
+# --- Issue #98: a career rating over a gappy database must say so. ---------
+#
+# Offseason reversion treats a season with no games as a played-nothing year,
+# so `elo_career` over a partial database is silently wrong. The check is
+# about league-wide coverage (the set of seasons in the loaded games), never
+# about one team skipping a year.
+
+
+def _seed_round_robin(conn: sqlite3.Connection, years: tuple[int, ...]) -> None:
+    """Teams 1-3 play a round robin in every one of `years`."""
+    for tid in (1, 2, 3):
+        _insert_team(conn, tid, f"Team {tid}")
+        for year in years:
+            _insert_team_season(conn, tid, year, "fbs")
+    game_id = 0
+    for year in years:
+        for home, away in ((1, 2), (2, 3), (3, 1)):
+            game_id += 1
+            _insert_game(conn, game_id, year, home, away, 28, 14)
+    conn.commit()
+
+
+def _season_gap_messages(record: list[warnings.WarningMessage]) -> list[str]:
+    return [str(w.message) for w in record if issubclass(w.category, SeasonGapWarning)]
+
+
+def test_elo_career_warns_naming_a_missing_season(tmp_path: Path) -> None:
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2003))
+
+    with pytest.warns(SeasonGapWarning) as record:
+        compute_and_store(conn, 2003, "elo_career")
+
+    assert _season_gap_messages(list(record)) == [
+        "elo_career cfb through 2003: season 2002 is not in the database; "
+        "offseason reversion treats it as a played-nothing year"
+    ]
+    conn.close()
+
+
+def test_elo_career_warning_names_ranges_compactly(tmp_path: Path) -> None:
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2003, 2004, 2005, 2013))
+
+    with pytest.warns(SeasonGapWarning) as record:
+        compute_and_store(conn, 2013, "elo_career")
+
+    assert _season_gap_messages(list(record)) == [
+        "elo_career cfb through 2013: seasons 2002, 2006-2012 are not in the database; "
+        "offseason reversion treats them as played-nothing years"
+    ]
+    conn.close()
+
+
+def test_elo_career_ignores_gaps_after_the_target_season(tmp_path: Path) -> None:
+    """`season <= year` is the load: a hole in 2004-2005 says nothing about 2003."""
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2002, 2003, 2006))
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        compute_and_store(conn, 2003, "elo_career")
+
+    assert _season_gap_messages(record) == []
+    conn.close()
+
+
+def test_elo_career_is_silent_when_one_team_skips_a_season(tmp_path: Path) -> None:
+    """League-wide coverage, not per-team: team 4 (an FCS side, say) plays in
+    2001 and 2003 only, but the league has every season, so nothing warns."""
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2002, 2003))
+    _insert_team(conn, 4, "Team 4")
+    _insert_game(conn, 100, 2001, 1, 4, 56, 0)
+    _insert_game(conn, 101, 2003, 2, 4, 49, 3)
+    conn.commit()
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        assert compute_and_store(conn, 2003, "elo_career") == 3
+
+    assert _season_gap_messages(record) == []
+    conn.close()
+
+
+@pytest.mark.parametrize("method", ["keener", "elo"])
+def test_single_season_methods_never_warn_on_a_gappy_db(tmp_path: Path, method: str) -> None:
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2003))
+
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        compute_and_store(conn, 2003, method)
+
+    assert _season_gap_messages(record) == []
+    conn.close()
+
+
+def test_season_gap_warning_reaches_stderr_from_cfb_rate(tmp_path: Path) -> None:
+    """`cfb rate` must show the gap. Run as a real process, because pytest's
+    own warning capture would swallow it in-process: a UserWarning subclass
+    under Python's default filters prints to stderr, once per year rated."""
+    db_path = _make_db(tmp_path)
+    conn = get_conn(db_path)
+    _seed_round_robin(conn, (2001, 2003, 2005))
+    conn.close()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHONWARNINGS")}
+    env["CFB_DB_PATH"] = str(db_path)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "cfb_strength.cli", "rate", "--years", "2003-2005"]
+        + ["--method", "elo_career"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "SeasonGapWarning: elo_career cfb through 2003: season 2002 is not" in result.stderr
+    assert "elo_career cfb through 2005: seasons 2002, 2004 are not" in result.stderr
+    assert "SeasonGapWarning" not in result.stdout
+
+
+def test_season_gap_warning_does_not_change_the_ratings(tmp_path: Path) -> None:
+    """The warning is a disclosure only: the stored rows are what the replay
+    over the loaded games produces, gap or no gap."""
+    conn = get_conn(_make_db(tmp_path))
+    _seed_round_robin(conn, (2001, 2003))
+
+    with pytest.warns(SeasonGapWarning):
+        compute_and_store(conn, 2003, "elo_career")
+    stored = {
+        r["team_id"]: r["rating"]
+        for r in conn.execute(
+            "SELECT team_id, rating FROM ratings WHERE year = 2003 AND method = 'elo_career'"
+        ).fetchall()
+    }
+    direct = EloCareerRating(ELO_CONFIGS["cfb"], {}).rate_through(
+        _load_games(conn, 2003, "cfb", history=True), 2003
+    )
+    assert stored == {tid: tr.rating for tid, tr in direct.items()}
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("seasons", "expected"),
+    [
+        ([], []),
+        ([2001], []),
+        ([2001, 2002, 2003], []),
+        ([2001, 2003], [(2002, 2002)]),
+        ([2003, 2001, 2001], [(2002, 2002)]),
+        (
+            [2001, 2003, 2004, 2005, 2013, 2017, 2019],
+            [(2002, 2002), (2006, 2012), (2014, 2016), (2018, 2018)],
+        ),
+    ],
+)
+def test_missing_season_ranges(seasons: list[int], expected: list[tuple[int, int]]) -> None:
+    assert _missing_season_ranges(seasons) == expected

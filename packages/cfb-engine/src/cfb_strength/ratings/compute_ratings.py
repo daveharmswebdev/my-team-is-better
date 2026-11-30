@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
-from collections.abc import Callable
+import warnings
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import get_args
 
@@ -226,6 +227,56 @@ def _load_games(
         )
         for row in rows
     ]
+
+
+class SeasonGapWarning(UserWarning):
+    """A career method rated from games whose seasons are not contiguous (#98).
+
+    A `UserWarning` subclass so Python's default filters print it to stderr
+    on `cfb rate` without any setup. It is deliberately not escalated to an
+    error in either package's pytest config: committed fixture dbs hold a
+    sparse set of seasons on purpose, and rating them is legitimate.
+    """
+
+
+def _missing_season_ranges(seasons: Iterable[int]) -> list[tuple[int, int]]:
+    """Inclusive (start, end) runs of seasons absent between the earliest and
+    latest of `seasons`. League-wide by construction: the caller passes every
+    loaded game's season, so one team skipping a year cannot register."""
+    present = sorted(set(seasons))
+    return [
+        (earlier + 1, later - 1)
+        for earlier, later in zip(present, present[1:], strict=False)
+        if later - earlier > 1
+    ]
+
+
+def _warn_on_season_gaps(games: list[Game], year: int, method: str, sport: str) -> None:
+    """Emit one `SeasonGapWarning` naming every season missing from a career
+    load. Offseason reversion treats a season with no games as a year in
+    which every team played nothing, so a partial database yields a
+    plausible-looking but wrong career table; this makes it visible. Only
+    seasons up to `year` are loaded, so a later gap never registers."""
+    # `Game.season` is optional on the contract; every row `_load_games`
+    # builds carries one, so the filter only satisfies the type.
+    gaps = _missing_season_ranges(game.season for game in games if game.season is not None)
+    if not gaps:
+        return
+    names = ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in gaps)
+    if len(gaps) == 1 and gaps[0][0] == gaps[0][1]:
+        detail = (
+            f"season {names} is not in the database; "
+            "offseason reversion treats it as a played-nothing year"
+        )
+    else:
+        detail = (
+            f"seasons {names} are not in the database; "
+            "offseason reversion treats them as played-nothing years"
+        )
+    warnings.warn(
+        SeasonGapWarning(f"{method} {sport} through {year}: {detail}"),
+        stacklevel=3,
+    )
 
 
 def _fbs_team_ids(conn: sqlite3.Connection, year: int, sport: str) -> set[int]:
@@ -596,6 +647,8 @@ def compute_and_store(conn: sqlite3.Connection, year: int, method: str, sport: s
         # season, so it is handed the full history and told which season it
         # is rating.
         games = _load_games(conn, year, sport, history=True)
+        # Disclosure only (#98): the ratings below are unchanged either way.
+        _warn_on_season_gaps(games, year, method, sport)
         full_ratings = impl.rate_through(games, year) if games else {}
     else:
         games = _load_games(conn, year, sport)
