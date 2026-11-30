@@ -59,8 +59,9 @@ Three or four coordinator sessions usually run in parallel, each in its own git 
   coordinator worktrees (`issue-*`) are yours to remove.
 - **Every spoke gets its own scratch directory** (the brief's `scratch_dir`, checked).
 - **Picking up a process change** (this file, `.claude/`): merge `main` into your branch.
-  Agent definitions, skills and hook settings reload live. CLAUDE.md and rules load at
-  session start, so start a fresh session to get those.
+  Skills and hook settings reload live. Agent definitions don't (measured, #321): an
+  agent merged in mid-session can't be delegated to until a fresh session. CLAUDE.md and
+  rules also load at session start, so start a fresh session to get those.
 
 ---
 
@@ -73,8 +74,9 @@ mis-scoped: fix the brief, don't ship the violation.
   names the tests; a return's `tests_run` records the red run and every command actually
   executed, never a claimed-but-unrun test.
 - **CI gates everything.** `.github/workflows/ci.yml` runs on every PR into `main` and
-  every push to `main`, and nothing merges with a red check. Known exceptions, listed so
-  nobody assumes more coverage than exists:
+  every push to `main`, and `.github/workflows/pr-body.yml` checks every PR's description
+  for `/ship`'s verification record (#374). Nothing merges with a red check. Known
+  exceptions, listed so nobody assumes more coverage than exists:
   - the persona smoke eval step always skips in CI, because there is no API key secret
     (#203).
 
@@ -89,8 +91,10 @@ mis-scoped: fix the brief, don't ship the violation.
   applying it before merging:
   `gh api -X PUT repos/daveharmswebdev/my-team-is-better/rulesets/23503171 --input .github/rulesets/main.json`.
   A required check that never reports leaves PRs waiting forever: on a rename, other open
-  PRs wait until they merge `main`. `test_ruleset.py` fails when the JSON and `ci.yml`
-  disagree, but it can't see the live ruleset.
+  PRs wait until they merge `main`. `test_ruleset.py` fails when the JSON and the
+  workflows' jobs disagree, but it can't see the live ruleset. It counts every workflow's
+  jobs whatever triggers them, so a push-only or scheduled workflow needs an exclusion
+  there first, or its job becomes a required check that never reports on a PR.
 - **Python side**: `uv`; `mypy --strict` across module boundaries; `import-linter` for
   enforced boundaries; `pytest`; ruff; pre-commit mirroring CI. Commands:
   `.claude/rules/python.md`.
@@ -145,7 +149,8 @@ another (#105).
 |---|---|---|
 | A spoke's edits stay inside its owned paths | PreToolUse `guard_edit_scope.py` | **warn**: a note in the spoke's context plus a log at `<git-common-dir>/claude-hooks/scope-warnings.jsonl`. Flip `edit_scope_mode` to `block` once the log stays clean (#205) |
 | Merging to `main` needs a PR and every CI job green; no force-push or deletion | GitHub ruleset `.github/rulesets/main.json` | block, no bypass |
-| The ruleset's required checks match `ci.yml`'s jobs | `claude-process` CI job | block (the file only; applying it to GitHub is manual) |
+| The ruleset's required checks match the workflows' jobs (`ci.yml`, `pr-body.yml`) | `claude-process` CI job | block (the file only; applying it to GitHub is manual) |
+| A PR description carries `/ship`'s verification record and an issue link | `pr-body` CI job (`pr-body.yml`) | block |
 | No push to `main`; no shared-stash use | PreToolUse `guard_bash.py` | block |
 | Brief shape; scope inside ownership; own scratch dir | `delegation.py render-brief` | block (the brief won't render) |
 | Return shape and its semantic rules | PreToolUse `delegation.py pre-handback` denies an invalid `SubagentHandback` report before it's delivered and sends the errors back to the spoke (2 retries). SubagentStop does the same for a return written as closing text. The coordinator re-checks with `delegation.py validate-return` | block; still invalid = delivered, flagged `malformed-return` |
