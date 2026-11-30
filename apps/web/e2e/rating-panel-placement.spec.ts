@@ -17,8 +17,9 @@ import { fillYear } from './fillYear.ts'
 // short for four games, so it is what proves the four-game minimum holds.
 //
 // The e2e files type-check against the DOM lib (tsconfig.e2e.json, #226), so
-// the small in-page reads below are typed callbacks. `MEASURE_LEDGER` is still
-// script text: a larger conversion left for its own round.
+// the in-page reads below, `measureLedger` included (#271), are typed
+// callbacks. Playwright ships a callback's source to the page, so anything it
+// needs from out here, like the ledger's footer text, goes in as its argument.
 
 interface Viewport {
   width: number
@@ -220,25 +221,31 @@ async function leaveAndExpectClosed(
  * is a native <dialog> with no role attribute, so `[role="dialog"]` is the
  * rating panel alone.
  */
-const MEASURE_LEDGER = `(() => {
+const measureLedger = ({
+  footerText,
+}: {
+  footerText: string
+}): LedgerLayout => {
   const dialog = document.querySelector('[role="dialog"]')
-  const box = (node) => {
+  if (dialog === null) throw new Error('no open rating panel')
+  const box = (node: Element): Box => {
     const r = node.getBoundingClientRect()
     return { top: r.top, bottom: r.bottom, left: r.left, right: r.right }
   }
-  const byText = (text) => {
+  const byText = (text: string): Element => {
     // Any heading level: the rule's level follows the page's outline (#219).
     const found = Array.from(
       dialog.querySelectorAll('h1, h2, h3, h4, h5, h6, p'),
-    ).find(
-      (node) => node.textContent === text,
-    )
-    if (!found) throw new Error('no element with text ' + text)
+    ).find((node) => node.textContent === text)
+    if (found === undefined) throw new Error('no element with text ' + text)
     return found
   }
   const list = dialog.querySelector('[aria-label="Games, in order"]')
+  if (list === null) throw new Error('no games list in the rating panel')
+  const footer = byText(footerText).parentElement
+  if (footer === null) throw new Error('the ledger footer has no parent')
   const listRect = list.getBoundingClientRect()
-  const listView = {
+  const listView: Box = {
     top: listRect.top + list.clientTop,
     bottom: listRect.top + list.clientTop + list.clientHeight,
     left: listRect.left,
@@ -248,7 +255,7 @@ const MEASURE_LEDGER = `(() => {
     dialog: box(dialog),
     dialogScrolls: dialog.scrollHeight > dialog.clientHeight + 1,
     rule: box(byText('The rule — same for every team')),
-    footer: box(byText('After ${GAMES_2005} games: 1,926.7').parentElement),
+    footer: box(footer),
     listView,
     listOverflowY: getComputedStyle(list).overflowY,
     listClientHeight: list.clientHeight,
@@ -260,7 +267,7 @@ const MEASURE_LEDGER = `(() => {
           row.top >= listView.top - 0.5 && row.bottom <= listView.bottom + 0.5,
       ).length,
   }
-})()`
+}
 
 for (const { viewport, triggerTops } of LAYOUTS) {
   test.describe(`at ${viewport.width}x${viewport.height}`, () => {
@@ -286,7 +293,9 @@ for (const { viewport, triggerTops } of LAYOUTS) {
             .getByRole('listitem'),
         ).toHaveCount(GAMES_2005)
 
-        const layout = await page.evaluate<LedgerLayout>(MEASURE_LEDGER)
+        const layout = await page.evaluate(measureLedger, {
+          footerText: `After ${GAMES_2005} games: 1,926.7`,
+        })
         const detail = JSON.stringify(layout)
         expect(inside(layout.dialog, viewportBox(viewport)), detail).toBe(true)
         expect(layout.dialogScrolls, detail).toBe(false)
